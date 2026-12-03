@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         AMQ Radio - Full Music Library
 // @namespace    https://animemusicquiz.com/
-// @version      2.4.3
+// @version      2.4.4
 // @description  Full anime music library, playlists, favorites and music player for AMQ.
 // @author       Sayuriii
 // @match        https://animemusicquiz.com/*
-// @updateURL    https://raw.githubusercontent.com/USERNAME/REPOSITORY/main/AMQ-Radio.user.js
-// @downloadURL  https://raw.githubusercontent.com/USERNAME/REPOSITORY/main/AMQ-Radio.user.js
+// @updateURL    https://raw.githubusercontent.com/Sayuriiipiano/AMQ-Radio---Library/main/AMQ-Radio.user.js
+// @downloadURL  https://raw.githubusercontent.com/Sayuriiipiano/AMQ-Radio---Library/main/AMQ-Radio.user.js
 // @grant        none
 // @run-at       document-idle
 // ==/UserScript==
@@ -20,37 +20,53 @@
 
     const STORAGE_KEY = "amqRadioData_v2";
 
-    const state = {
-        songs: [],
-        filteredSongs: [],
-        queue: [],
-        queueIndex: -1,
-        currentSong: null,
+  const state = {
+    songs: [],
+    filteredSongs: [],
+    queue: [],
+    queueIndex: -1,
+    queueShuffle: false,
+    currentSong: null,
 
-        favorites: [],
-        playlists: [],
-        songNotes: {},
+    favorites: [],
+playlists: [],
+songNotes: {},
+recentlyPlayed: [],
 
-        search: "",
-        type: "all",
-        songType: "all",
-        year: "all",
-        season: "all",
-        sort: "anime",
-        displayField: "title",
-        animeTitleLanguage: "english",
+recentlyAdded: [],
+knownSongIds: [],
+recentlyAddedInitialized: false,
 
-        mediaMode: "image",
+    search: "",
+    type: "all",
+    searchScope: "all",
+    songType: "all",
+    year: "all",
+    season: "all",
+    sort: "anime",
+    displayField: "title",
+    animeTitleLanguage: "english",
 
-        shuffle: false,
-        repeat: false,
-        watchedOnly: true,
+    mediaMode: "image",
 
-        initialized: false,
-        libraryReady: false,
-        pendingPlayback: false,
-        currentView: "library"
-    };
+    shuffle: false,
+    repeat: false,
+    watchedOnly: true,
+
+    initialized: false,
+    libraryReady: false,
+    pendingPlayback: false,
+
+    // Browsing selections
+    selectedArtist: null,
+    selectedAnime: null,
+    selectedSeason: null,
+
+    // Navigation history for the Back button
+    browseHistory: [],
+
+    currentView: "library"
+};
 
     const mediaCache = new Map();
     const pendingMediaRequests = new Set();
@@ -68,7 +84,7 @@
     // STORAGE
     // ============================================================
 
-    function loadStorage() {
+  function loadStorage() {
     state.watchedOnly = true;
 
     try {
@@ -79,7 +95,6 @@
         state.favorites = saved.favorites || [];
         state.playlists = saved.playlists || [];
 
-        // The Image/Video toggle was removed: the dashboard shows the cover only.
         state.mediaMode = "image";
 
         state.animeTitleLanguage =
@@ -106,24 +121,74 @@
                 }
             });
         }
+
+        // Recently Played: restore up to 100 unique song IDs.
+        if (Array.isArray(saved.recentlyPlayed)) {
+            state.recentlyPlayed = [
+                ...new Set(
+                    saved.recentlyPlayed
+                        .filter(id =>
+                            typeof id === "string" ||
+                            typeof id === "number"
+                        )
+                        .map(String)
+                )
+            ].slice(0, 100);
+        }
+
+        // Recently Added: restore tracked song IDs.
+        if (Array.isArray(saved.recentlyAdded)) {
+            state.recentlyAdded = [
+                ...new Set(
+                    saved.recentlyAdded
+                        .filter(id =>
+                            typeof id === "string" ||
+                            typeof id === "number"
+                        )
+                        .map(String)
+                )
+            ];
+        }
+
+        // Known songs: restore IDs used for detecting future additions.
+        if (Array.isArray(saved.knownSongIds)) {
+            state.knownSongIds = [
+                ...new Set(
+                    saved.knownSongIds
+                        .filter(id =>
+                            typeof id === "string" ||
+                            typeof id === "number"
+                        )
+                        .map(String)
+                )
+            ];
+        }
+
+        state.recentlyAddedInitialized =
+            saved.recentlyAddedInitialized === true;
+
     } catch (error) {
         console.error("[AMQ Radio] Storage loading failed:", error);
     }
 }
 
-    function saveStorage() {
-        try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify({
-                favorites: state.favorites,
-                playlists: state.playlists,
-                mediaMode: state.mediaMode,
-                animeTitleLanguage: state.animeTitleLanguage,
-                songNotes: state.songNotes
-            }));
-        } catch (error) {
-            console.error("[AMQ Radio] Storage saving failed:", error);
-        }
+function saveStorage() {
+    try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({
+            favorites: state.favorites,
+            playlists: state.playlists,
+            mediaMode: state.mediaMode,
+            animeTitleLanguage: state.animeTitleLanguage,
+            songNotes: state.songNotes,
+            recentlyPlayed: state.recentlyPlayed,
+recentlyAdded: state.recentlyAdded,
+knownSongIds: state.knownSongIds,
+recentlyAddedInitialized: state.recentlyAddedInitialized
+        }));
+    } catch (error) {
+        console.error("[AMQ Radio] Storage saving failed:", error);
     }
+}
 
     // ============================================================
     // INITIALIZATION
@@ -236,217 +301,307 @@
     }
 
     // ============================================================
-    // PLAYBACK
-    // ============================================================
+// PLAYBACK
+// ============================================================
 
-    function playSong(song) {
-        if (!song) return;
+function addToRecentlyPlayed(song) {
+    if (!song || song.annSongId == null) return;
 
-        state.currentSong = song;
-        state.pendingPlayback = true;
+    const songId = String(song.annSongId);
 
-        audio.pause();
-        video.pause();
+    state.recentlyPlayed = [
+        songId,
+        ...state.recentlyPlayed.filter(id => String(id) !== songId)
+    ].slice(0, 100);
 
-        updateNowPlaying();
-        updateSongRows();
-        updateDashboardMedia();
+    saveStorage();
 
-        if (state.mediaMode === "video") {
-            if (song.video720 || song.video480) {
-                startVideo(song.video720 || song.video480);
-                return;
-            }
+    // Refresh the history if it is currently visible.
+    if (state.currentView === "recentlyPlayed") {
+        renderCurrentView();
+    }
+}
 
-            if (song.mp3Link || song.mp3) {
-                startAudio(song.mp3Link || song.mp3);
-            }
+function playSong(song) {
+    if (!song) return;
 
-            if (!song.video720 && !song.video480) {
-                fetchSong(song);
-            }
+    state.currentSong = song;
+    state.pendingPlayback = true;
 
+    audio.pause();
+    video.pause();
+
+    updateNowPlaying();
+    updateSongRows();
+    updateDashboardMedia();
+
+    if (state.mediaMode === "video") {
+        if (song.video720 || song.video480) {
+            startVideo(song.video720 || song.video480);
             return;
         }
 
         if (song.mp3Link || song.mp3) {
             startAudio(song.mp3Link || song.mp3);
-        } else {
+        }
+
+        if (!song.video720 && !song.video480) {
             fetchSong(song);
         }
+
+        return;
     }
 
-    function startAudio(url) {
-        if (!url) return;
+    if (song.mp3Link || song.mp3) {
+        startAudio(song.mp3Link || song.mp3);
+    } else {
+        fetchSong(song);
+    }
+}
 
-        video.pause();
+function startAudio(url) {
+    if (!url) return;
 
-        audio.src = url;
-        audio.load();
+    const song = state.currentSong;
 
-        audio.play().then(() => {
-            state.pendingPlayback = false;
-        }).catch(error => {
-            state.pendingPlayback = false;
-            console.warn("[AMQ Radio] Audio playback error:", error);
-        });
+    video.pause();
 
-        updatePlayerButtons();
+    audio.src = url;
+    audio.load();
+
+    audio.play().then(() => {
+        state.pendingPlayback = false;
+        addToRecentlyPlayed(song);
+    }).catch(error => {
+        state.pendingPlayback = false;
+        console.warn("[AMQ Radio] Audio playback error:", error);
+    });
+
+    updatePlayerButtons();
+}
+
+function startVideo(url) {
+    if (!url) return;
+
+    const song = state.currentSong;
+
+    audio.pause();
+
+    video.style.display = "block";
+
+    if (video.src !== url) {
+        video.src = url;
+        video.load();
     }
 
-    function startVideo(url) {
-        if (!url) return;
+    video.play().then(() => {
+        state.pendingPlayback = false;
+        addToRecentlyPlayed(song);
+    }).catch(error => {
+        state.pendingPlayback = false;
 
-        audio.pause();
+        const status = document.getElementById("amqRadioVideoStatus");
 
-        video.style.display = "block";
-
-        if (video.src !== url) {
-            video.src = url;
-            video.load();
+        if (status) {
+            status.textContent =
+                "Press play on the video if automatic playback was blocked.";
         }
 
-        video.play().then(() => {
-            state.pendingPlayback = false;
-        }).catch(error => {
-            state.pendingPlayback = false;
+        console.warn("[AMQ Radio] Video playback error:", error);
+    });
 
-            const status = document.getElementById("amqRadioVideoStatus");
+    updatePlayerButtons();
+}
 
-            if (status) {
-                status.textContent =
-                    "Press play on the video if automatic playback was blocked.";
-            }
+function fetchSong(song) {
+    requestSongInfo(song, true);
+}
 
-            console.warn("[AMQ Radio] Video playback error:", error);
-        });
+function togglePlayback() {
+    if (!state.currentSong) {
+        if (state.queue.length) {
+            playQueueIndex(0);
+        } else if (state.filteredSongs.length) {
+            playSong(state.filteredSongs[0]);
+        }
 
-        updatePlayerButtons();
+        return;
     }
 
-    function fetchSong(song) {
-        requestSongInfo(song, true);
+    const active = getActiveMedia();
+
+    if (!active.src) {
+        playSong(state.currentSong);
+        return;
     }
 
-    function togglePlayback() {
-        if (!state.currentSong) {
-            if (state.queue.length) {
-                playQueueIndex(0);
-            } else if (state.filteredSongs.length) {
-                playSong(state.filteredSongs[0]);
-            }
-
-            return;
-        }
-
-        const active = getActiveMedia();
-
-        if (!active.src) {
-            playSong(state.currentSong);
-            return;
-        }
-
-        if (active.paused) {
-            active.play().catch(console.warn);
-        } else {
-            active.pause();
-        }
-
-        updatePlayerButtons();
+    if (active.paused) {
+        active.play().catch(console.warn);
+    } else {
+        active.pause();
     }
 
-    function onSongEnded() {
-        const active = getActiveMedia();
+    updatePlayerButtons();
+}
 
-        if (state.repeat && state.currentSong) {
-            active.currentTime = 0;
-            active.play().catch(console.warn);
-            return;
-        }
+function onSongEnded() {
+    const active = getActiveMedia();
 
-        playNext();
+    if (state.repeat && state.currentSong) {
+        active.currentTime = 0;
+        active.play().catch(console.warn);
+        return;
     }
 
-    function playNext() {
-        if (state.queue.length && state.queueIndex < state.queue.length - 1) {
-            playQueueIndex(state.queueIndex + 1);
-            return;
-        }
+    playNext();
+}
 
-        if (state.shuffle) {
-            playRandom();
-            return;
-        }
+function getActivePlaybackSongs() {
+    const view = state.currentView || "library";
 
-        if (state.queue.length) return;
-
-        const songs = state.filteredSongs.length
-            ? state.filteredSongs
-            : state.songs;
-
-        if (!songs.length) return;
-
-        if (!state.currentSong) {
-            playSong(songs[0]);
-            return;
-        }
-
-        const index = songs.findIndex(
-            song => String(song.annSongId) === String(state.currentSong.annSongId)
-        );
-
-        playSong(songs[(index + 1) % songs.length]);
+    if (view === "favorites") {
+        return getFavoriteSongs();
     }
 
-    function playPrevious() {
-        const active = getActiveMedia();
+    if (view === "recentlyPlayed") {
+        return getRecentlyPlayedSongs();
+    }
 
-        if (active.currentTime > 3) {
-            active.currentTime = 0;
-            return;
+    if (view === "recentlyAdded") {
+        return getRecentlyAddedSongs();
+    }
+
+    if (view === "artist") {
+        return getArtistSongs(state.selectedArtist);
+    }
+
+    if (view === "anime") {
+        return getAnimeSongs(state.selectedAnime);
+    }
+
+    if (view === "season") {
+        return getSeasonSongs(state.selectedSeason);
+    }
+
+    if (view === "library") {
+        return state.filteredSongs;
+    }
+
+    return [];
+}
+function playNext() {
+    // Continue through the current queue.
+    if (state.queue.length && state.queueIndex < state.queue.length - 1) {
+        playQueueIndex(state.queueIndex + 1);
+        return;
+    }
+
+    // Reshuffle the playlist when its shuffled queue ends.
+    if (state.queue.length && state.queueShuffle) {
+        const shuffled = [...state.queue];
+
+        for (let i = shuffled.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+
+            [shuffled[i], shuffled[j]] =
+                [shuffled[j], shuffled[i]];
         }
 
+        // Avoid immediately repeating the previous song.
+        if (
+            shuffled.length > 1 &&
+            String(shuffled[0].annSongId) ===
+            String(state.currentSong?.annSongId)
+        ) {
+            [shuffled[0], shuffled[1]] =
+                [shuffled[1], shuffled[0]];
+        }
+
+        state.queue = shuffled;
+        state.queueIndex = -1;
+
+        playQueueIndex(0);
+        return;
+    }
+
+    // Don't jump from an exhausted queue into the library.
+    if (state.queue.length) return;
+
+    if (state.shuffle) {
+        playRandom();
+        return;
+    }
+
+    const songs = getActivePlaybackSongs();
+
+    if (!songs.length) return;
+
+    if (!state.currentSong) {
+        playSong(songs[0]);
+        return;
+    }
+
+    const index = songs.findIndex(
+        song => String(song.annSongId) ===
+            String(state.currentSong.annSongId)
+    );
+
+    playSong(songs[(index + 1) % songs.length]);
+}
+
+function playPrevious() {
+    const active = getActiveMedia();
+
+    if (active.currentTime > 3) {
+        active.currentTime = 0;
+        return;
+    }
+
+    if (state.queue.length) {
         if (state.queueIndex > 0) {
             playQueueIndex(state.queueIndex - 1);
-            return;
         }
 
-        const songs = state.filteredSongs.length
-            ? state.filteredSongs
-            : state.songs;
+        return;
+    }
 
-        const index = songs.findIndex(
-            song => state.currentSong &&
-                String(song.annSongId) === String(state.currentSong.annSongId)
+    const songs = getActivePlaybackSongs();
+
+    const index = songs.findIndex(
+        song => state.currentSong &&
+            String(song.annSongId) ===
+            String(state.currentSong.annSongId)
+    );
+
+    if (index > 0) {
+        playSong(songs[index - 1]);
+    }
+}
+
+function playRandom() {
+    const songs = getActivePlaybackSongs();
+
+    if (!songs.length) return;
+
+    let availableSongs = songs;
+
+    if (songs.length > 1 && state.currentSong) {
+        const filtered = songs.filter(
+            song => String(song.annSongId) !==
+                String(state.currentSong.annSongId)
         );
 
-        if (index > 0) {
-            playSong(songs[index - 1]);
+        if (filtered.length) {
+            availableSongs = filtered;
         }
     }
 
-    function playRandom() {
-        const songs = state.filteredSongs.length
-            ? state.filteredSongs
-            : state.songs;
+    const song = availableSongs[
+        Math.floor(Math.random() * availableSongs.length)
+    ];
 
-        if (!songs.length) return;
-
-        let song;
-
-        if (songs.length === 1) {
-            song = songs[0];
-        } else {
-            do {
-                song = songs[Math.floor(Math.random() * songs.length)];
-            } while (
-                state.currentSong &&
-                String(song.annSongId) === String(state.currentSong.annSongId)
-            );
-        }
-
-        playSong(song);
-    }
+    playSong(song);
+}
 
     // ============================================================
     // MEDIA URL HANDLING
@@ -1692,21 +1847,66 @@
                 );
             }
 
-            state.songs = songs;
-            state.libraryReady = true;
+          state.songs = songs;
 
-            applyFilters();
+// Recently Added: track additions to the watched library only.
+if (state.watchedOnly) {
+    const currentSongIds = [
+        ...new Set(
+            songs
+                .filter(song =>
+                    typeof song.annSongId === "string" ||
+                    typeof song.annSongId === "number"
+                )
+                .map(song => String(song.annSongId))
+        )
+    ];
 
-            document.getElementById("amqRadioStatus").textContent =
-                "Library loaded successfully";
+    let newIds = [];
 
-            console.log(`[AMQ Radio] Loaded ${songs.length} songs.`);
+    if (!state.recentlyAddedInitialized) {
+        // First run: establish the existing watched library as baseline.
+        state.knownSongIds = currentSongIds;
+        state.recentlyAdded = [];
+        state.recentlyAddedInitialized = true;
+
+    } else {
+        const knownIds = new Set(state.knownSongIds);
+
+        newIds = currentSongIds.filter(
+            id => !knownIds.has(id)
+        );
+
+        if (newIds.length) {
+            state.recentlyAdded = [
+                ...newIds,
+                ...state.recentlyAdded.filter(
+                    id => !newIds.includes(id)
+                )
+            ];
+        }
+
+        state.knownSongIds = [
+            ...new Set([
+                ...state.knownSongIds,
+                ...currentSongIds
+            ])
+        ];
+    }
+
+    saveStorage();
+
+    if (newIds.length && state.currentView === "recentlyAdded") {
+        renderCurrentView();
+    }
+}
+
+state.libraryReady = true;
+
+applyFilters();
 
         } catch (error) {
-            console.error("[AMQ Radio] Library rebuilding failed:", error);
-
-            document.getElementById("amqRadioStatus").textContent =
-                "Library loading failed. Check console.";
+            console.error("[AMQ Radio] Library rebuild failed:", error);
         }
     }
 
@@ -1715,109 +1915,132 @@
     // ============================================================
 
     function applyFilters() {
-        const search = state.search.toLowerCase();
+    const searchTerms = state.search
+        .toLowerCase()
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
 
-        let songs = state.songs.filter(song => {
-            if (state.type !== "all" && song.type !== state.type) {
-                return false;
-            }
+    let songs = state.songs.filter(song => {
+        if (state.type !== "all" && song.type !== state.type) {
+            return false;
+        }
 
-            if (state.songType !== "all" && song.songType !== state.songType) {
-                return false;
-            }
+        if (state.songType !== "all" && song.songType !== state.songType) {
+            return false;
+        }
 
-            if (state.year !== "all" && String(song.year) !== String(state.year)) {
-                return false;
-            }
+        if (state.year !== "all" && String(song.year) !== String(state.year)) {
+            return false;
+        }
 
-            if (state.season !== "all" && song.season !== state.season) {
-                return false;
-            }
+        if (state.season !== "all" && song.season !== state.season) {
+            return false;
+        }
 
-            if (search) {
-                const searchable = [
+        if (searchTerms.length > 0) {
+            const searchFields = {
+                all: [
                     song.title,
                     song.artist,
                     song.animeEnglish,
                     song.animeRomaji,
                     song.songType
-                ].join(" ").toLowerCase();
+                ],
+                anime: [
+                    song.animeEnglish,
+                    song.animeRomaji
+                ],
+                artist: [
+                    song.artist
+                ],
+                song: [
+                    song.title
+                ]
+            };
 
-                if (!searchable.includes(search)) return false;
-            }
+            const searchable = (
+                searchFields[state.searchScope] || searchFields.all
+            ).join(" ").toLowerCase();
 
-            return true;
-        });
+            const matchesAllTerms = searchTerms.every(term =>
+                searchable.includes(term)
+            );
 
-        const seasonOrder = {
-            Winter: 0,
-            Spring: 1,
-            Summer: 2,
-            Fall: 3
-        };
+            if (!matchesAllTerms) return false;
+        }
 
-        const typeOrder = {
-            OP: 0,
-            ED: 1,
-            Insert: 2
-        };
+        return true;
+    });
 
-        songs.sort((a, b) => {
-            switch (state.sort) {
-                case "title":
-                    return a.title.localeCompare(b.title);
+    const seasonOrder = {
+        Winter: 0,
+        Spring: 1,
+        Summer: 2,
+        Fall: 3
+    };
 
-                case "artist":
-                    return a.artist.localeCompare(b.artist);
+    const typeOrder = {
+        OP: 0,
+        ED: 1,
+        Insert: 2
+    };
 
-                case "year":
-                    return (Number(a.year) || 0) - (Number(b.year) || 0);
+    songs.sort((a, b) => {
+        switch (state.sort) {
+            case "title":
+                return a.title.localeCompare(b.title);
 
-                case "season":
-                    return (
-                        (seasonOrder[a.season] ?? 99) -
-                        (seasonOrder[b.season] ?? 99)
-                    ) || (
-                        (Number(a.year) || 0) -
-                        (Number(b.year) || 0)
-                    );
+            case "artist":
+                return a.artist.localeCompare(b.artist);
 
-                case "songType":
-                    return (
-                        (typeOrder[a.type] ?? 99) -
-                        (typeOrder[b.type] ?? 99)
-                    ) || (
-                        a.songNumber - b.songNumber
-                    );
+            case "year":
+                return (Number(a.year) || 0) - (Number(b.year) || 0);
 
-                case "anime":
-                default:
-                    return getAnimeTitle(a).localeCompare(getAnimeTitle(b));
-            }
-        });
+            case "season":
+                return (
+                    (seasonOrder[a.season] ?? 99) -
+                    (seasonOrder[b.season] ?? 99)
+                ) || (
+                    (Number(a.year) || 0) -
+                    (Number(b.year) || 0)
+                );
 
-        state.filteredSongs = songs;
+            case "songType":
+                return (
+                    (typeOrder[a.type] ?? 99) -
+                    (typeOrder[b.type] ?? 99)
+                ) || (
+                    a.songNumber - b.songNumber
+                );
 
-        renderCurrentView();
-        updateStatistics();
-    }
+            case "anime":
+            default:
+                return getAnimeTitle(a).localeCompare(getAnimeTitle(b));
+        }
+    });
 
-    function getUniqueValues(property) {
-        return [...new Set(
-            state.songs
-                .map(song => song[property])
-                .filter(Boolean)
-        )].sort((a, b) =>
-            String(a).localeCompare(String(b), undefined, {
-                numeric: true
-            })
-        );
-    }
+    state.filteredSongs = songs;
 
-    // ============================================================
-    // FAVORITES
-    // ============================================================
+    renderCurrentView();
+    updateStatistics();
+}
 
+function getUniqueValues(property) {
+    return [...new Set(
+        state.songs
+            .map(song => song[property])
+            .filter(Boolean)
+    )].sort((a, b) =>
+        String(a).localeCompare(String(b), undefined, {
+            numeric: true
+        })
+    );
+}
+
+// ============================================================
+// FAVORITES
+// ============================================================
     function isFavorite(song) {
         return state.favorites.some(
             id => String(id) === String(song.annSongId)
@@ -2536,8 +2759,51 @@
             }
 
             .amqRadioDetailArtist {
-                color: #9ce0d1;
-            }
+    color: #9ce0d1;
+}
+
+.amqRadioArtistLink {
+    color: #9ce0d1;
+    cursor: pointer;
+    text-decoration: underline;
+    text-decoration-color: rgba(156, 224, 209, 0.4);
+    text-underline-offset: 3px;
+    transition: color 0.15s ease;
+}
+
+.amqRadioArtistLink:hover {
+    color: #c4fff0;
+    text-decoration-color: #c4fff0;
+}
+
+.amqRadioArtistHeader {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+
+    margin-bottom: 16px;
+    padding: 12px 15px;
+
+    background: #171923;
+    border-bottom: 1px solid rgba(156, 224, 209, 0.25);
+}
+
+.amqRadioArtistHeader h2 {
+    margin: 0;
+    color: #9ce0d1;
+    font-size: 18px;
+    font-weight: 600;
+}
+
+.amqRadioArtistHeader span {
+    color: #999;
+    font-size: 12px;
+}
 
             .amqRadioDetailSeason {
                 color: #d4b8ff;
@@ -3195,8 +3461,16 @@ button.addEventListener("pointerup", () => {
                     </button>
 
                     <button class="amqRadioNav" data-view="favorites">
-                        ♥ Favorites
-                    </button>
+    ♥ Favorites
+</button>
+
+<button class="amqRadioNav" data-view="recentlyPlayed">
+    ◷ Recently Played
+</button>
+<button class="amqRadioNav" data-view="recentlyAdded">
+    ✦ Recently Added
+</button>
+
 
                     <button class="amqRadioNav" data-view="playlists">
                         ▤ Playlists
@@ -3317,8 +3591,16 @@ button.addEventListener("pointerup", () => {
 
                     <div id="amqRadioFilters">
 
-                        <input id="amqRadioSearch"
-                               placeholder="Search anime, song or artist...">
+                      <input id="amqRadioSearch"
+       placeholder="Search anime, song or artist...">
+
+<select id="amqRadioSearchScope">
+    <option value="all">Search in: All</option>
+    <option value="anime">Search in: Anime</option>
+    <option value="artist">Search in: Artist</option>
+    <option value="song">Search in: Song</option>
+</select>
+
 
                         <select id="amqRadioType">
                             <option value="all">All categories</option>
@@ -3458,7 +3740,10 @@ button.addEventListener("pointerup", () => {
         applyFilters();
     }
 );
-
+document.getElementById("amqRadioSearchScope").onchange = event => {
+    state.searchScope = event.target.value;
+    applyFilters();
+};
 // Backspace fix
 document.getElementById("amqRadioSearch").addEventListener("keydown", event => {
     if (event.key === "Backspace") {
@@ -3597,27 +3882,44 @@ watchedButton.classList.toggle("active", state.watchedOnly);
         document.getElementById("amqRadio").style.display = "none";
     }
 
-    function switchView(view) {
-        document.querySelectorAll(".amqRadioNav[data-view]").forEach(button => {
-            button.classList.toggle(
-                "active",
-                button.dataset.view === view
-            );
-        });
+ function switchView(view) {
+    document.querySelectorAll(".amqRadioNav[data-view]").forEach(button => {
+        button.classList.toggle(
+            "active",
+            button.dataset.view === view
+        );
+    });
 
-        const queuePanel = document.getElementById("amqRadioQueue");
-        const filters = document.getElementById("amqRadioFilters");
+    // Clear the old playlist queue when switching to a song collection.
+    if (
+        view === "library" ||
+        view === "favorites" ||
+        view === "recentlyPlayed" ||
+        view === "recentlyAdded" ||
+        view === "artist" ||
+        view === "anime" ||
+        view === "season"
+    ) {
+        state.queue = [];
+        state.queueIndex = -1;
+        state.queueShuffle = false;
 
-        queuePanel.style.display = view === "queue" ? "block" : "none";
-
-        filters.style.display = ["playlists", "queue"].includes(view)
-            ? "none"
-            : "flex";
-
-        state.currentView = view;
-
-        renderCurrentView();
+        renderQueue();
     }
+
+    const queuePanel = document.getElementById("amqRadioQueue");
+    const filters = document.getElementById("amqRadioFilters");
+
+    queuePanel.style.display = view === "queue" ? "block" : "none";
+
+    filters.style.display = ["playlists", "queue"].includes(view)
+        ? "none"
+        : "flex";
+
+    state.currentView = view;
+
+    renderCurrentView();
+}
 
     function toggleWatched() {
         state.watchedOnly = !state.watchedOnly;
@@ -3654,22 +3956,199 @@ watchedButton.classList.toggle("active", state.watchedOnly);
     // RENDERING
     // ============================================================
 
-    function renderCurrentView() {
-        const view = state.currentView || "library";
+function getRecentlyPlayedSongs() {
+    const songsById = new Map(
+        state.songs.map(song => [
+            String(song.annSongId),
+            song
+        ])
+    );
 
-        if (view === "library") {
-            renderLibrary();
-        } else if (view === "favorites") {
-            renderSongCollection(
-                getFavoriteSongs(),
-                "No favorites yet."
-            );
-        } else if (view === "playlists") {
-            renderPlaylists();
-        } else if (view === "queue") {
-            renderQueue();
-        }
+    return state.recentlyPlayed
+        .map(id => songsById.get(String(id)))
+        .filter(Boolean);
+}
+
+function getRecentlyAddedSongs() {
+    const songsById = new Map(
+        state.songs.map(song => [
+            String(song.annSongId),
+            song
+        ])
+    );
+
+    return state.recentlyAdded
+        .map(id => songsById.get(String(id)))
+        .filter(Boolean);
+}
+
+function getArtistSongs(artist) {
+    if (!artist) return [];
+
+    const normalizedArtist = String(artist).trim().toLowerCase();
+
+    return state.songs.filter(song =>
+        String(song.artist || "").trim().toLowerCase() ===
+        normalizedArtist
+    );
+}
+
+function getAnimeSongs(anime) {
+    if (!anime) return [];
+
+    const animeKey = String(
+        typeof anime === "object"
+            ? anime.english
+            : anime
+    ).trim().toLowerCase();
+
+    return state.songs.filter(song =>
+        String(song.animeEnglish || song.anime || "")
+            .trim()
+            .toLowerCase() === animeKey
+    );
+}
+
+function getSeasonSongs(season) {
+    if (!season) return [];
+
+    const seasonKey = String(season).trim().toLowerCase();
+
+    return state.songs.filter(song =>
+        getSeasonText(song).trim().toLowerCase() === seasonKey
+    );
+}
+
+function openBrowseView(view, selection) {
+    const listViews = [
+    "library",
+    "favorites",
+    "recentlyPlayed",
+    "recentlyAdded",
+    "artist",
+    "anime",
+    "season"
+];
+
+    if (listViews.includes(state.currentView)) {
+        state.browseHistory.push({
+            view: state.currentView,
+            selectedArtist: state.selectedArtist,
+            selectedAnime: state.selectedAnime
+                ? { ...state.selectedAnime }
+                : null,
+            selectedSeason: state.selectedSeason,
+            scrollTop: document.getElementById("amqRadioSongList")?.scrollTop || 0
+        });
     }
+
+    if (view === "artist") {
+        state.selectedArtist = selection;
+
+    } else if (view === "anime") {
+        state.selectedAnime = selection;
+
+    } else if (view === "season") {
+        state.selectedSeason = selection;
+    }
+
+    switchView(view);
+}
+
+function openArtistView(artist) {
+    if (!artist) return;
+
+    openBrowseView("artist", artist);
+}
+
+function openAnimeView(song) {
+    if (!song) return;
+
+    openBrowseView("anime", {
+        english: song.animeEnglish || song.anime || "Unknown Anime",
+        romaji: song.animeRomaji || song.animeEnglish || song.anime || "Unknown Anime"
+    });
+}
+
+function openSeasonView(song) {
+    if (!song) return;
+
+    const season = getSeasonText(song);
+
+    if (!season) return;
+
+    openBrowseView("season", season);
+}
+
+function goBack() {
+    if (!state.browseHistory.length) return;
+
+    const previous = state.browseHistory.pop();
+
+    state.selectedArtist = previous.selectedArtist;
+    state.selectedAnime = previous.selectedAnime;
+    state.selectedSeason = previous.selectedSeason;
+
+    switchView(previous.view);
+
+    requestAnimationFrame(() => {
+        const list = document.getElementById("amqRadioSongList");
+
+        if (list) {
+            list.scrollTop = previous.scrollTop;
+        }
+    });
+}
+
+function renderCurrentView() {
+    const view = state.currentView || "library";
+
+    if (view === "library") {
+        renderLibrary();
+
+    } else if (view === "favorites") {
+        renderSongCollection(
+            getFavoriteSongs(),
+            "No favorites yet."
+        );
+
+    } else if (view === "recentlyPlayed") {
+        renderSongCollection(
+            getRecentlyPlayedSongs(),
+            "No recently played songs yet."
+        );
+
+    } else if (view === "recentlyAdded") {
+        renderSongCollection(
+            getRecentlyAddedSongs(),
+            "No recently added songs yet."
+        );
+
+    } else if (view === "artist") {
+        renderSongCollection(
+            getArtistSongs(state.selectedArtist),
+            "No songs found for this artist."
+        );
+
+    } else if (view === "anime") {
+        renderSongCollection(
+            getAnimeSongs(state.selectedAnime),
+            "No songs found for this anime."
+        );
+
+    } else if (view === "season") {
+        renderSongCollection(
+            getSeasonSongs(state.selectedSeason),
+            "No songs found for this season."
+        );
+
+    } else if (view === "playlists") {
+        renderPlaylists();
+
+    } else if (view === "queue") {
+        renderQueue();
+    }
+}
 
     function renderLibrary() {
         renderSongCollection(
@@ -3734,274 +4213,376 @@ watchedButton.classList.toggle("active", state.watchedOnly);
         return "ins";
     }
 
-    function renderSongCollection(songs, emptyMessage) {
-        const container =
-            document.getElementById("amqRadioSongList");
+ function renderSongCollection(songs, emptyMessage) {
+    const container =
+        document.getElementById("amqRadioSongList");
 
-        if (rowObserver) rowObserver.disconnect();
+    if (rowObserver) rowObserver.disconnect();
 
-        if (!songs.length) {
-            container.innerHTML =
-                `<div id="amqRadioEmpty">${escapeHTML(emptyMessage)}</div>`;
+    let browseHeader = "";
 
-            return;
+    if (["artist", "anime", "season"].includes(state.currentView)) {
+        let heading = "";
+
+        if (state.currentView === "artist") {
+            heading = state.selectedArtist || "Unknown Artist";
+
+        } else if (state.currentView === "anime") {
+            heading = state.animeTitleLanguage === "romaji"
+                ? state.selectedAnime?.romaji
+                : state.selectedAnime?.english;
+
+            heading = heading || "Unknown Anime";
+
+        } else if (state.currentView === "season") {
+            heading = state.selectedSeason || "Unknown Season";
         }
 
-        container.innerHTML = songs.map(song => {
-            const playing = state.currentSong &&
-                String(state.currentSong.annSongId) ===
-                String(song.annSongId);
+        browseHeader = `
+            <div class="amqRadioArtistHeader">
+                <button class="amqRadioSmallButton"
+                        data-browse-back
+                        title="Go back">← Back</button>
 
-            const headline = getHeadline(song);
+                <h2>${escapeHTML(heading)}</h2>
 
-            return `
-                <div class="amqRadioSong ${playing ? "playing" : ""}"
-                     data-id="${escapeHTML(song.annSongId)}">
-
-                    <div class="amqRadioSongInfo">
-
-                        <div class="amqRadioHeadline">
-                            ${escapeHTML(headline)}
-                        </div>
-
-                        <div class="amqRadioSongDetails">
-
-                            ${state.displayField !== "title"
-                                ? `<span class="amqRadioDetailTitle">Song: ${escapeHTML(song.title)}</span>`
-                                : ""}
-
-                            ${state.displayField !== "anime"
-                                ? `<span class="amqRadioDetailAnime">Anime: ${escapeHTML(getAnimeTitle(song))}</span>`
-                                : ""}
-
-                            ${state.displayField !== "artist"
-                                ? `<span class="amqRadioDetailArtist">Artist: ${escapeHTML(song.artist)}</span>`
-                                : ""}
-
-                            ${getSeasonText(song)
-                                ? `<span class="amqRadioDetailSeason">${escapeHTML(getSeasonText(song))}</span>`
-                                : ""}
-
-                        </div>
-
-                        <div class="amqRadioMediaLinks">
-                            ${createMediaLinkHTML(song)}
-                        </div>
-
-                    </div>
-
-                    <div class="amqRadioType ${getSongTypeClass(song)}">
-                        ${escapeHTML(song.songType || song.type)}
-                    </div>
-
-                    <button class="amqRadioSmallButton"
-                            data-action="favorite"
-                            title="Favorite">
-                        ${isFavorite(song) ? "♥" : "♡"}
-                    </button>
-
-                    <button class="amqRadioSmallButton"
-                            data-action="queue"
-                            title="Add to queue">＋</button>
-
-                    <button class="amqRadioSmallButton"
-                            data-action="playlist"
-                            title="Add to playlist">▤</button>
-
-                </div>
-            `;
-        }).join("");
-
-        container.querySelectorAll(".amqRadioSong").forEach(row => {
-            const id = row.dataset.id;
-
-            const song = songs.find(
-                item => String(item.annSongId) === id
-            );
-
-            if (!song) return;
-
-            row.onclick = event => {
-                const target = event.target;
-                const action = target.dataset.action;
-
-                if (target.closest("a")) return;
-
-                if (target.closest("[data-copy-url]")) {
-                    copyButtonLink(
-                        target.closest("[data-copy-url]")
-                    );
-
-                    return;
-                }
-
-                if (action === "favorite") {
-                    toggleFavorite(song);
-                    return;
-                }
-
-                if (action === "queue") {
-                    addToQueue(song);
-                    return;
-                }
-
-                if (action === "playlist") {
-                    addToPlaylist(song);
-                    return;
-                }
-
-                playSong(song);
-            };
-        });
-
-        observeSongRowsForMedia(container, songs);
+                <span>${songs.length} songs</span>
+            </div>
+        `;
     }
 
+    if (!songs.length) {
+        container.innerHTML =
+            browseHeader +
+            `<div id="amqRadioEmpty">${escapeHTML(emptyMessage)}</div>`;
+
+        container.querySelector("[data-browse-back]")?.addEventListener(
+            "click",
+            goBack
+        );
+
+        return;
+    }
+
+    container.innerHTML = browseHeader + songs.map(song => {
+        const playing = state.currentSong &&
+            String(state.currentSong.annSongId) ===
+            String(song.annSongId);
+
+        const headline = getHeadline(song);
+
+        let headlineHTML = escapeHTML(headline);
+
+        if (state.displayField === "artist") {
+            headlineHTML = `
+                <span class="amqRadioArtistLink"
+                      data-action="artist">${escapeHTML(headline)}</span>
+            `;
+
+        } else if (state.displayField === "anime") {
+            headlineHTML = `
+                <span class="amqRadioArtistLink"
+                      data-action="anime">${escapeHTML(headline)}</span>
+            `;
+        }
+
+        return `
+            <div class="amqRadioSong ${playing ? "playing" : ""}"
+                 data-id="${escapeHTML(song.annSongId)}">
+
+                <div class="amqRadioSongInfo">
+
+                    <div class="amqRadioHeadline">
+                        ${headlineHTML}
+                    </div>
+
+                    <div class="amqRadioSongDetails">
+
+                        ${state.displayField !== "title"
+                            ? `<span class="amqRadioDetailTitle">Song: ${escapeHTML(song.title)}</span>`
+                            : ""}
+
+                        ${state.displayField !== "anime"
+                            ? `<span class="amqRadioDetailAnime">Anime: <span class="amqRadioArtistLink" data-action="anime">${escapeHTML(getAnimeTitle(song))}</span></span>`
+                            : ""}
+
+                        ${state.displayField !== "artist"
+                            ? `<span class="amqRadioDetailArtist">Artist: <span class="amqRadioArtistLink" data-action="artist">${escapeHTML(song.artist)}</span></span>`
+                            : ""}
+
+                        ${getSeasonText(song)
+                            ? `<span class="amqRadioDetailSeason">Season: <span class="amqRadioArtistLink" data-action="season">${escapeHTML(getSeasonText(song))}</span></span>`
+                            : ""}
+
+                    </div>
+
+                    <div class="amqRadioMediaLinks">
+                        ${createMediaLinkHTML(song)}
+                    </div>
+
+                </div>
+
+                <div class="amqRadioType ${getSongTypeClass(song)}">
+                    ${escapeHTML(song.songType || song.type)}
+                </div>
+
+                <button class="amqRadioSmallButton"
+                        data-action="favorite"
+                        title="Favorite">
+                    ${isFavorite(song) ? "♥" : "♡"}
+                </button>
+
+                <button class="amqRadioSmallButton"
+                        data-action="queue"
+                        title="Add to queue">＋</button>
+
+                <button class="amqRadioSmallButton"
+                        data-action="playlist"
+                        title="Add to playlist">▤</button>
+
+            </div>
+        `;
+    }).join("");
+
+    container.querySelector("[data-browse-back]")?.addEventListener(
+        "click",
+        goBack
+    );
+
+    container.querySelectorAll(".amqRadioSong").forEach(row => {
+        const id = row.dataset.id;
+
+        const song = songs.find(
+            item => String(item.annSongId) === id
+        );
+
+        if (!song) return;
+
+        row.onclick = event => {
+            const target = event.target;
+
+            if (target.closest("a")) return;
+
+            if (target.closest("[data-copy-url]")) {
+                copyButtonLink(
+                    target.closest("[data-copy-url]")
+                );
+
+                return;
+            }
+
+            const actionElement = target.closest("[data-action]");
+            const action = actionElement?.dataset.action;
+
+            if (action === "artist") {
+                openArtistView(song.artist);
+                return;
+            }
+
+            if (action === "anime") {
+                openAnimeView(song);
+                return;
+            }
+
+            if (action === "season") {
+                openSeasonView(song);
+                return;
+            }
+
+            if (action === "favorite") {
+                toggleFavorite(song);
+                return;
+            }
+
+            if (action === "queue") {
+                addToQueue(song);
+                return;
+            }
+
+            if (action === "playlist") {
+                addToPlaylist(song);
+                return;
+            }
+
+            playSong(song);
+        };
+    });
+
+    observeSongRowsForMedia(container, songs);
+}
     // ============================================================
     // PLAYLIST RENDERING
     // ============================================================
 
-    function renderPlaylists() {
-        const container =
-            document.getElementById("amqRadioSongList");
+        // ============================================================
+// PLAYLIST RENDERING
+// ============================================================
 
-        if (rowObserver) rowObserver.disconnect();
+function renderPlaylists() {
+    const container =
+        document.getElementById("amqRadioSongList");
 
-        container.innerHTML = "";
+    if (rowObserver) rowObserver.disconnect();
 
-        const toolbar = document.createElement("div");
-        toolbar.style.padding = "12px";
+    container.innerHTML = "";
 
-        const createButton = document.createElement("button");
+    const toolbar = document.createElement("div");
+    toolbar.style.padding = "12px";
 
-        createButton.className = "amqRadioControl";
-        createButton.textContent = "+ Create playlist";
-        createButton.type = "button";
-        createButton.addEventListener("click", () => createPlaylist());
+    const createButton = document.createElement("button");
 
-        toolbar.appendChild(createButton);
-        container.appendChild(toolbar);
+    createButton.className = "amqRadioControl";
+    createButton.textContent = "+ Create playlist";
+    createButton.type = "button";
+    createButton.addEventListener("click", () => createPlaylist());
 
-        if (!state.playlists.length) {
-            const empty = document.createElement("div");
+    toolbar.appendChild(createButton);
+    container.appendChild(toolbar);
 
-            empty.id = "amqRadioEmpty";
-            empty.textContent = "No playlists created yet.";
+    if (!state.playlists.length) {
+        const empty = document.createElement("div");
 
-            container.appendChild(empty);
-            return;
-        }
+        empty.id = "amqRadioEmpty";
+        empty.textContent = "No playlists created yet.";
 
-        for (const playlist of state.playlists) {
-            const songs = getPlaylistSongs(playlist);
+        container.appendChild(empty);
+        return;
+    }
 
-            const row = document.createElement("div");
-            row.className = "amqRadioPlaylistRow";
+    for (const playlist of state.playlists) {
+        const songs = getPlaylistSongs(playlist);
 
-            const title = document.createElement("div");
-            title.className = "amqRadioPlaylistTitle";
-            title.textContent =
-                `${playlist.name} (${songs.length} songs)`;
+        const row = document.createElement("div");
+        row.className = "amqRadioPlaylistRow";
 
-            const actions = document.createElement("div");
-            actions.className = "amqRadioPlaylistActions";
+        const title = document.createElement("div");
+        title.className = "amqRadioPlaylistTitle";
+        title.textContent =
+            `${playlist.name} (${songs.length} songs)`;
 
-            const play = makeButton("Play playlist", () => {
-                if (!songs.length) return;
+        const actions = document.createElement("div");
+        actions.className = "amqRadioPlaylistActions";
 
-                state.queue = [...songs];
-                state.queueIndex = -1;
+        // Normal playlist playback
+        const play = makeButton("▶ Play", () => {
+            if (!songs.length) return;
 
-                playQueueIndex(0);
-                renderQueue();
-            });
+            state.queue = [...songs];
+            state.queueShuffle = false;
+            state.queueIndex = -1;
 
-            play.disabled = songs.length === 0;
+            playQueueIndex(0);
+            renderQueue();
+        });
 
-            const rename = makeButton("Rename", () => {
-                renamePlaylist(playlist.id);
-            });
+        play.disabled = songs.length === 0;
 
-            const remove = makeButton("Delete", () => {
-                deletePlaylist(playlist.id);
-            });
+        // Shuffle only this playlist
+        const shuffle = makeButton("🔀 Shuffle", () => {
+            if (!songs.length) return;
 
-            actions.append(play, rename, remove);
+            const shuffled = [...songs];
 
-            row.append(title, actions);
+            for (let i = shuffled.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
 
-            if (!songs.length) {
-                const empty = document.createElement("div");
-
-                empty.className = "amqRadioHint";
-                empty.textContent = "This playlist is empty.";
-
-                row.appendChild(empty);
+                [shuffled[i], shuffled[j]] =
+                    [shuffled[j], shuffled[i]];
             }
 
-            songs.forEach((song, index) => {
-                const track = document.createElement("div");
-                track.className = "amqRadioPlaylistTrack";
+            state.queue = shuffled;
+            state.queueShuffle = true;
+            state.queueIndex = -1;
 
-                const name = document.createElement("div");
-                name.className = "amqRadioPlaylistTrackName";
+            playQueueIndex(0);
+            renderQueue();
+        });
 
-                name.textContent =
-                    `${song.songType} · ${song.title} — ${getAnimeTitle(song)}`;
+        shuffle.disabled = songs.length === 0;
 
-                name.title = "Click to play";
-                name.onclick = () => playSong(song);
+        const rename = makeButton("Rename", () => {
+            renamePlaylist(playlist.id);
+        });
 
-                const buttons = document.createElement("div");
-                buttons.className = "amqRadioPlaylistTrackButtons";
+        const remove = makeButton("Delete", () => {
+            deletePlaylist(playlist.id);
+        });
 
-                const up = makeButton("↑", () => {
-                    movePlaylistSong(playlist.id, index, -1);
-                });
+        actions.append(play, shuffle, rename, remove);
 
-                up.disabled = index === 0;
-                up.title = "Move up";
+        row.append(title, actions);
 
-                const down = makeButton("↓", () => {
-                    movePlaylistSong(playlist.id, index, 1);
-                });
+        if (!songs.length) {
+            const empty = document.createElement("div");
 
-                down.disabled = index === songs.length - 1;
-                down.title = "Move down";
+            empty.className = "amqRadioHint";
+            empty.textContent = "This playlist is empty.";
 
-                const playTrack = makeButton("▶", () => {
-                    playSong(song);
-                });
+            row.appendChild(empty);
+        }
 
-                playTrack.title = "Play song";
+        songs.forEach((song, index) => {
+            const track = document.createElement("div");
+            track.className = "amqRadioPlaylistTrack";
 
-                const deleteTrack = makeButton("×", () => {
-                    removeFromPlaylist(playlist.id, song.annSongId);
-                });
+            const name = document.createElement("div");
+            name.className = "amqRadioPlaylistTrackName";
 
-                deleteTrack.title = "Remove from playlist";
+            name.textContent =
+                `${song.songType} · ${song.title} — ${getAnimeTitle(song)}`;
 
-                buttons.append(up, down, playTrack, deleteTrack);
+            name.title = "Click to play";
+            name.onclick = () => playSong(song);
 
-                track.append(name, buttons);
-                row.appendChild(track);
+            const buttons = document.createElement("div");
+            buttons.className = "amqRadioPlaylistTrackButtons";
+
+            const up = makeButton("↑", () => {
+                movePlaylistSong(playlist.id, index, -1);
             });
 
-            container.appendChild(row);
-        }
+            up.disabled = index === 0;
+            up.title = "Move up";
+
+            const down = makeButton("↓", () => {
+                movePlaylistSong(playlist.id, index, 1);
+            });
+
+            down.disabled = index === songs.length - 1;
+            down.title = "Move down";
+
+            const playTrack = makeButton("▶", () => {
+                playSong(song);
+            });
+
+            playTrack.title = "Play song";
+
+            const deleteTrack = makeButton("×", () => {
+                removeFromPlaylist(playlist.id, song.annSongId);
+            });
+
+            deleteTrack.title = "Remove from playlist";
+
+            buttons.append(up, down, playTrack, deleteTrack);
+
+            track.append(name, buttons);
+            row.appendChild(track);
+        });
+
+        container.appendChild(row);
     }
+}
 
-    function makeButton(text, callback) {
-        const button = document.createElement("button");
+function makeButton(text, callback) {
+    const button = document.createElement("button");
 
-        button.className = "amqRadioSmallButton";
-        button.type = "button";
-        button.textContent = text;
-        button.onclick = callback;
+    button.className = "amqRadioSmallButton";
+    button.type = "button";
+    button.textContent = text;
+    button.onclick = callback;
 
-        return button;
-    }
-
+    return button;
+}
     // ============================================================
     // QUEUE RENDERING
     // ============================================================
@@ -4055,37 +4636,128 @@ watchedButton.classList.toggle("active", state.watchedOnly);
     // PLAYER UI
     // ============================================================
 
-    function updateNowPlaying() {
+   function updateNowPlaying() {
     const song = state.currentSong;
 
+    const createBrowseLink = (text, action, callback) => {
+        const link = document.createElement("span");
+
+        link.className = "amqRadioArtistLink";
+        link.textContent = text;
+        link.dataset.action = action;
+        link.setAttribute("role", "button");
+        link.tabIndex = 0;
+
+        link.addEventListener("click", callback);
+
+        link.addEventListener("keydown", event => {
+            if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                callback();
+            }
+        });
+
+        return link;
+    };
+
+    const addSeparator = container => {
+        container.appendChild(
+            document.createTextNode(" · ")
+        );
+    };
+
+    // Bottom player: song title
     document.getElementById("amqRadioNowTitle").textContent =
         song ? song.title : "Nothing playing";
 
-    document.getElementById("amqRadioNowAnime").textContent =
-        song
-            ? `${getAnimeTitle(song)} · ${song.artist}`
-            : "Select a song";
+    // Bottom player: anime and artist
+    const bottomInfo =
+        document.getElementById("amqRadioNowAnime");
 
+    bottomInfo.replaceChildren();
+
+    if (song) {
+        bottomInfo.appendChild(
+            createBrowseLink(
+                getAnimeTitle(song),
+                "anime",
+                () => openAnimeView(song)
+            )
+        );
+
+        addSeparator(bottomInfo);
+
+        bottomInfo.appendChild(
+            createBrowseLink(
+                song.artist,
+                "artist",
+                () => openArtistView(song.artist)
+            )
+        );
+
+    } else {
+        bottomInfo.textContent = "Select a song";
+    }
+
+    // Top dashboard: headline
     document.getElementById("amqRadioNowTitleTop").textContent =
         song ? getHeadline(song) : "Nothing playing";
 
-    document.getElementById("amqRadioNowArtistTop").textContent =
-        song
-            ? `${song.title} · ${song.artist}`
-            : "Select a song from the library";
+    // Top dashboard: song title and artist
+    const artistInfo =
+        document.getElementById("amqRadioNowArtistTop");
 
+    artistInfo.replaceChildren();
+
+    if (song) {
+        artistInfo.appendChild(
+            document.createTextNode(`${song.title} · `)
+        );
+
+        artistInfo.appendChild(
+            createBrowseLink(
+                song.artist,
+                "artist",
+                () => openArtistView(song.artist)
+            )
+        );
+
+    } else {
+        artistInfo.textContent = "Select a song from the library";
+    }
+
+    // Top dashboard: anime, song type and season
     const animeInfoTop =
         document.getElementById("amqRadioNowAnimeTop");
 
     animeInfoTop.replaceChildren();
 
     if (song) {
-        const animeText = document.createElement("span");
-        animeText.className = "amqRadioNowAnimeText";
-        animeText.textContent =
-            `${getAnimeTitle(song)} · ${song.songType} · ${getSeasonText(song)}`;
+        animeInfoTop.appendChild(
+            createBrowseLink(
+                getAnimeTitle(song),
+                "anime",
+                () => openAnimeView(song)
+            )
+        );
 
-        animeInfoTop.appendChild(animeText);
+        animeInfoTop.appendChild(
+            document.createTextNode(` · ${song.songType}`)
+        );
+
+        const season = getSeasonText(song);
+
+        if (season) {
+            addSeparator(animeInfoTop);
+
+            animeInfoTop.appendChild(
+                createBrowseLink(
+                    season,
+                    "season",
+                    () => openSeasonView(song)
+                )
+            );
+        }
 
         const mediaLinks = document.createElement("span");
         mediaLinks.className = "amqRadioNowMediaLinks";
